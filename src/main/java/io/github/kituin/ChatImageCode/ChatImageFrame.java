@@ -1,163 +1,171 @@
 package io.github.kituin.ChatImageCode;
 
-import com.google.common.collect.Lists;
-
-import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
-import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.math.BigDecimal;
-import java.math.RoundingMode;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
 import static io.github.kituin.ChatImageCode.ChatImageCodeInstance.CLIENT_ADAPTER;
 import static io.github.kituin.ChatImageCode.ChatImageFrame.FrameError.LOADING_FROM_SERVER;
-import static io.github.kituin.ChatImageCode.ChatImageFrame.FrameError.TIMEOUT;
-import static io.github.kituin.ChatImageCode.ClientStorage.URL_PROGRESS;
 
+/** One texture, optionally followed by the remaining frames of an animation. */
 public class ChatImageFrame<T> {
-    /**
-     * 设定宽度
-     */
+    private static final int DEFAULT_DELAY_MS = 100;
+
+    private final IClientAdapter owner;
+    private final List<ChatImageFrame<T>> siblings = new ArrayList<>();
+    private final int delayMillis;
+    private volatile T id;
     private int width;
-    /**
-     * 设定高度
-     */
     private int height;
-    /**
-     * 原始高度
-     */
-    private int originalHeight;
-    /**
-     * 原始宽度
-     */
     private int originalWidth;
-    /**
-     * 不同版本mc的材质ID
-     */
-    private T id;
-    /**
-     * 若是gif,则包含除第一帧外的剩余
-     */
-    private final List<ChatImageFrame<T>> siblings = Lists.newArrayList();
-    /**
-     * 报错
-     */
+    private int originalHeight;
     private FrameError error = FrameError.LOADING;
-    /**
-     * gif的帧序号
-     */
-    private int index = 0;
-    /**
-     * 若是gif,表示当前帧已经停留序号,等于gifSpeed则下一帧
-     */
-    private int butter = 0;
+    private int index;
+    private int butter;
+    private boolean started;
+    private long frameStartNanos;
 
+    /** Takes ownership of a texture stream supplied by a legacy adapter. */
     public ChatImageFrame(InputStream image) {
-        try {
-            TextureReader<T> temp = CLIENT_ADAPTER.loadTexture(image);
-            this.id = temp.getId();
-            this.originalWidth = temp.getWidth();
-            this.originalHeight = temp.getHeight();
+        owner = CLIENT_ADAPTER;
+        delayMillis = DEFAULT_DELAY_MS;
+        try (InputStream input = image) {
+            if (owner != null && input != null) {
+                init(owner.loadTexture(input));
+            } else {
+                error = FrameError.FILE_LOAD_ERROR;
+            }
         } catch (IOException e) {
-            this.error = FrameError.FILE_LOAD_ERROR;
+            release();
+            error = FrameError.FILE_LOAD_ERROR;
         }
+    }
 
-    }
     public ChatImageFrame(BufferedImage image) {
+        this(image, DEFAULT_DELAY_MS);
+    }
+
+    ChatImageFrame(BufferedImage image, int delayMillis) {
+        owner = CLIENT_ADAPTER;
+        this.delayMillis = delayMillis > 0 ? delayMillis : DEFAULT_DELAY_MS;
+        if (owner == null || image == null) {
+            error = FrameError.FILE_LOAD_ERROR;
+            return;
+        }
         try {
-            ByteArrayOutputStream os = new ByteArrayOutputStream();
-            ImageIO.write(image, "png", os);
-            TextureReader<T> temp = CLIENT_ADAPTER.loadTexture(new ByteArrayInputStream(os.toByteArray()));
-            this.id = temp.getId();
-            this.originalWidth = temp.getWidth();
-            this.originalHeight = temp.getHeight();
+            init(owner.loadTexture(image));
         } catch (IOException e) {
-            this.error = FrameError.FILE_LOAD_ERROR;
+            error = FrameError.FILE_LOAD_ERROR;
         }
     }
+
+    private void init(TextureReader<T> texture) {
+        if (texture == null || texture.getId() == null) {
+            error = FrameError.ID_NOT_FOUND;
+            return;
+        }
+        originalWidth = texture.getWidth();
+        originalHeight = texture.getHeight();
+        id = texture.getId();
+        if (originalWidth <= 0 || originalHeight <= 0) {
+            release();
+            error = FrameError.FILE_LOAD_ERROR;
+        }
+    }
+
     public ChatImageFrame(FrameError error) {
+        owner = null;
+        delayMillis = DEFAULT_DELAY_MS;
         this.error = error;
     }
 
     public ChatImageFrame<T> append(ChatImageFrame<T> frame) {
-        this.siblings.add(frame);
+        siblings.add(frame);
         return this;
     }
 
-
-    /**
-     * 检查所有帧导入完毕
-     * @return 是否完毕
-     */
-    public boolean checkLoad()
-    {
-        if(id == null){
-            return false;
+    /** Estimated texture storage, counting one RGBA copy of each frame. */
+    public long estimatedBytes() {
+        long bytes = id == null ? 0 : 4L * originalWidth * originalHeight;
+        for (ChatImageFrame<T> frame : siblings) {
+            bytes += frame.estimatedBytes();
         }
-        for (int i = 0; i < this.siblings.size(); i++) {
-            if(this.siblings.get(i).getId()==null){
-                return false;
+        return bytes;
+    }
+
+    void retire() {
+        if (owner == null) release();
+        else owner.scheduleTextureRelease(this::release);
+    }
+
+    /** Release through the adapter that registered each texture, even after a client change. */
+    public void release() {
+        T texture;
+        synchronized (this) {
+            texture = id;
+            id = null;
+        }
+        if (texture != null) {
+            try {
+                owner.releaseTexture(texture);
+            } catch (RuntimeException ex) {
+                ChatImageCodeInstance.warn("Failed to release image texture", ex);
             }
         }
-        return true;
+        for (ChatImageFrame<T> frame : siblings) {
+            frame.release();
+        }
     }
 
-    /**
-     * 载入图片
-     * @param limitWidth limitWidth
-     * @param limitHeight limitHeight
-     * @return 载入成功返回true, 失败则为false
-     */
-    public boolean loadImage(int limitWidth, int limitHeight) {
+    public boolean checkLoad() {
         if (id == null) return false;
-        if (index == 0) {
-            limitSize(limitWidth, limitHeight);
-        } else {
-            this.siblings.get(index - 1).limitSize(limitWidth, limitHeight);
+        for (ChatImageFrame<T> frame : siblings) {
+            if (frame.id == null) return false;
         }
         return true;
     }
 
-    /**
-     * limit display image width and height
-     *
-     * @param limitWidth limitWidth
-     * @param limitHeight limitHeight
-     */
+    private ChatImageFrame<T> currentFrame() {
+        return index == 0 ? this : siblings.get(index - 1);
+    }
+
+    public boolean loadImage(int limitWidth, int limitHeight) {
+        if (getId() == null) return false;
+        limitSize(limitWidth, limitHeight);
+        return true;
+    }
+
+    /** Scale down once using the original aspect ratio. Even a thin strip stays visible. */
     public void limitSize(int limitWidth, int limitHeight) {
-        this.width = originalWidth;
-        this.height = originalHeight;
-        BigDecimal b = new BigDecimal((float) originalHeight / originalWidth);
-        double hx = b.setScale(2, RoundingMode.HALF_UP).doubleValue();
-        if (width > limitWidth) {
-            width = limitWidth;
-            height = (int) (limitWidth * hx);
+        ChatImageFrame<T> current = currentFrame();
+        int w = current.originalWidth;
+        int h = current.originalHeight;
+        if (w <= 0 || h <= 0) {
+            width = height = 0;
+            return;
         }
-        if (height > limitHeight) {
-            height = limitHeight;
-            width = (int) (limitHeight / hx);
+        int maxWidth = Math.max(1, Math.min(w, limitWidth));
+        int maxHeight = Math.max(1, Math.min(h, limitHeight));
+        if ((long) maxWidth * h <= (long) maxHeight * w) {
+            width = maxWidth;
+            height = Math.max(1, (int) ((long) maxWidth * h / w));
+        } else {
+            height = maxHeight;
+            width = Math.max(1, (int) ((long) maxHeight * w / h));
         }
     }
 
-    /**
-     * 如果Id==null,再使用该方法
-     * @return {@link FrameError}
-     */
     public FrameError getError() {
         return error;
     }
 
     public T getId() {
-        if (index == 0) {
-            return id;
-        } else {
-            return this.siblings.get(index - 1).getId();
-        }
+        return id == null ? null : currentFrame().id;
     }
 
     public int getHeight() {
@@ -185,62 +193,78 @@ public class ChatImageFrame<T> {
     }
 
     public void setIndex(int index) {
-        this.index = index;
+        this.index = Math.floorMod(index, siblings.size() + 1);
+        started = false;
     }
 
+    /** @deprecated Playback now follows the GIF clock instead of a render counter. */
+    @Deprecated
     public int getButter() {
         return butter;
     }
 
+    /** @deprecated Retained for existing adapters. This no longer changes playback timing. */
+    @Deprecated
     public void setButter(int butter) {
         this.butter = butter;
     }
 
-    /**
-     * GIF动图循环
-     * @param gifSpeed gif速率
-     * @return this
-     */
-    public ChatImageFrame gifLoop(int gifSpeed) {
-        int gifLength = this.siblings.size();
-        if (gifLength != 0) {
-            if (this.butter == gifSpeed) {
-                this.index = ((this.index + 1) % ( gifLength + 1));
-                this.butter = 0;
-            } else {
-                this.butter = ((this.butter + 1) % (gifSpeed + 1));
-            }
+    /** Advance GIF and animated WebP playback. A rate of 2.0 halves each source delay. */
+    public ChatImageFrame<T> gifLoop(double gifRate) {
+        return gifLoop(gifRate, System.nanoTime());
+    }
+
+    ChatImageFrame<T> gifLoop(double gifRate, long nowNanos) {
+        if (siblings.isEmpty()) return this;
+        if (!started) {
+            started = true;
+            frameStartNanos = nowNanos;
+            return this;
         }
+
+        if (!Double.isFinite(gifRate)) gifRate = 1.0;
+        double rate = Math.max(ChatImageConfig.MIN_GIF_RATE, Math.min(ChatImageConfig.MAX_GIF_RATE, gifRate));
+        double nanosPerMillis = 1_000_000.0 / rate;
+        long elapsed = nowNanos - frameStartNanos;
+        long duration = Math.round(currentFrame().delayMillis * nanosPerMillis);
+        if (elapsed < duration) return this;
+
+        while (elapsed >= duration) {
+            elapsed -= duration;
+            index = (index + 1) % (siblings.size() + 1);
+            if (index == 0) {
+                // Skip whole loops after the user has been away from this tooltip.
+                long cycle = Math.round(delayMillis * nanosPerMillis);
+                for (ChatImageFrame<T> frame : siblings) cycle += Math.round(frame.delayMillis * nanosPerMillis);
+                elapsed %= cycle;
+            }
+            duration = Math.round(currentFrame().delayMillis * nanosPerMillis);
+        }
+        frameStartNanos = nowNanos - elapsed;
         return this;
     }
 
-    /**
-     * 获取错误信息
-     * @param newText 字符串文本的新建
-     * @param newTranslatableText 翻译文本的新建
-     * @param appendText 抽象类文本的添加
-     * @param code CICODE
-     * @return 抽象类文本
-     * @param <Mutable> 抽象类文本
-     */
-    public<Mutable>  Mutable getErrorMessage(Function<String, Mutable> newText,
-                                              Function<String, Mutable> newTranslatableText,
-                                              BiFunction<Mutable, Mutable, Mutable> appendText,
-                                              ChatImageCode code) {
+    public <Mutable> Mutable getErrorMessage(Function<String, Mutable> newText,
+                                             Function<String, Mutable> newTranslatableText,
+                                             BiFunction<Mutable, Mutable, Mutable> appendText,
+                                             ChatImageCode code) {
         switch (error) {
             case FILE_NOT_FOUND:
-                if (code.isSendFromSelf()) {
-                    return appendText.apply(newText.apply(code.getUrl()), newTranslatableText.apply(error.toTranslationKey()));
-                } else {
+                if (!code.isSendFromSelf()) {
                     return newTranslatableText.apply(LOADING_FROM_SERVER.toTranslationKey());
                 }
-            case INVALID_IMAGE_URL: case INVALID_URL:
+                return appendText.apply(newText.apply(code.getUrl()), newTranslatableText.apply(error.toTranslationKey()));
+            case INVALID_IMAGE_URL:
+            case INVALID_URL:
                 return appendText.apply(newText.apply(code.getUrl()), newTranslatableText.apply(error.toTranslationKey()));
             case LOADING:
-                if (URL_PROGRESS.containsKey(code.getUrl())) return CLIENT_ADAPTER.getProcessMessage(URL_PROGRESS.get(code.getUrl()));
+                Integer progress = ClientStorage.getProgress(code.getUrl());
+                IClientAdapter adapter = CLIENT_ADAPTER;
+                if (progress != null && adapter != null) return adapter.getProcessMessage(progress);
         }
         return newTranslatableText.apply(error.toTranslationKey());
     }
+
     public enum FrameError {
         /**
          * 找不到该文件
@@ -293,16 +317,22 @@ public class ChatImageFrame<T> {
         /**
          * 图片过大
          */
-        FILE_TOO_LARGE;
+        FILE_TOO_LARGE,
+        DRAFT_TOO_LONG,
+        NO_ATTACHMENT_CHANNEL,
+        ATTACHMENT_UNAVAILABLE,
+        ATTACHMENT_BUSY,
+        UNSUPPORTED_CODEC,
+        INTEGRITY_FAILED,
+        STORAGE_ERROR,
+        CACHE_FULL;
 
         /**
          * 快速转换为翻译键
          * @return "{小写name}.chatimage.exception"
          */
-        public String toTranslationKey()
-        {
-            String name = name();
-            return name.toLowerCase() + ".chatimage.exception";
+        public String toTranslationKey() {
+            return name().toLowerCase(Locale.ROOT) + ".chatimage.exception";
         }
     }
 

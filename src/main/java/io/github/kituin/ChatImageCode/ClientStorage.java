@@ -1,74 +1,131 @@
 package io.github.kituin.ChatImageCode;
 
+import io.github.kituin.ChatImageCode.exception.FileTooLargeException;
+
+import java.io.IOException;
+import java.nio.file.Path;
 import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
-import static io.github.kituin.ChatImageCode.ChatImageCodeInstance.LOGGER;
-/**
- * 客户端存储
- *
- * @author kitUIN
- */
+/** Compatibility facade for a single Minecraft client session. */
 public class ClientStorage {
-    /**
-     * 下载进度
-     */
     public static HashMap<String, Integer> URL_PROGRESS = new HashMap<>();
-    /**
-     * 图片缓存
-     */
-    private static final HashMap<String, ChatImageFrame> images = new HashMap<>();
+    private static final Map<String, Integer> nsfws = new ConcurrentHashMap<>();
+    private static volatile ChatImageConfig settings = new ChatImageConfig();
+    private static volatile ImageCache current = new ImageCache(settings);
+
+    static ImageCache cache() {
+        return current;
+    }
+
+    public static synchronized void configure(ChatImageConfig config) {
+        settings = config;
+        current.configure(config);
+    }
+
+    /** Call on disconnect. In-flight work belongs to the previous cache and cannot repopulate this one. */
+    public static void clear() {
+        ImageCache old;
+        synchronized (HttpImageHandler.class) {
+            HttpImageHandler.cancelAll();
+            synchronized (ClientStorage.class) {
+                old = current;
+                current = new ImageCache(settings);
+                URL_PROGRESS.clear();
+                nsfws.clear();
+            }
+        }
+        old.close();
+    }
+
+    public static synchronized Integer getProgress(String url) {
+        return URL_PROGRESS.get(url);
+    }
+
+    static synchronized void setProgress(String url, Integer progress) {
+        if (progress == null) URL_PROGRESS.remove(url);
+        else URL_PROGRESS.put(url, progress);
+    }
+
+    /** Capture the destination session before queueing IO. Late transfers cannot populate a new cache. */
+    public static Attachments attachments() {
+        return new Attachments(current);
+    }
+
+    public static final class CacheBusyException extends IOException {
+        CacheBusyException() {
+            super("Image decoder queue full");
+        }
+    }
+
+    public static final class Attachments {
+        private final ImageCache destination;
+
+        private Attachments(ImageCache destination) {
+            this.destination = destination;
+        }
+
+        /** A cold attachment has exactly one owner until the transfer succeeds or fails. */
+        public boolean begin(String ref, boolean connected) {
+            return destination.begin(ref, connected);
+        }
+
+        public void accept(String ref, Path file, int size) throws IOException {
+            validate(ref, size);
+            destination.accept(ref, file, size, true);
+        }
+
+        /** A sender preview is optional. Never start a decode just to preserve an upload. */
+        public void rememberUpload(String ref, Path file, int size) throws IOException {
+            validate(ref, size);
+            destination.accept(ref, file, size, false);
+        }
+
+        private static void validate(String ref, int size) throws IOException {
+            if (!ImageAccess.isAttachment(ref) || size <= 0) throw new IOException("Invalid attachment");
+            if (size > ImageLimits.maxBytes()) throw new FileTooLargeException();
+        }
+
+        public void error(String ref, ChatImageFrame.FrameError error) {
+            destination.error(ref, error);
+        }
+    }
+
+    public static void loadBytes(String url, byte[] bytes) {
+        current.load(url, bytes);
+    }
+
     public static void AddImage(String url, ChatImageFrame frame) {
-        images.put(url, frame);
+        current.put(url, frame);
     }
+
     public static boolean ContainImage(String url) {
-        return images.containsKey(url);
+        return current.contains(url);
     }
 
-    /**
-     * 图片存在并且已经加载入材质中
-     * @param url 图片Url
-     * @return 是否存在
-     */
+    /** A restorable image or pending decode also satisfies the request. */
     public static boolean ContainImageAndCheck(String url) {
-        if(images.containsKey(url)) return images.get(url).getId() != null;
-        return false;
+        return current.available(url);
     }
+
     public static ChatImageFrame getImage(String url) {
-        if(ContainImage(url))
-            return images.get(url);
-        else
-            return null;
+        return current.get(url);
     }
 
-    /**
-     * 添加进入本地图片序列报错
-     *
-     * @param url   url
-     * @param error 报错
-     */
     public static void AddImageError(String url, ChatImageFrame.FrameError error) {
-        LOGGER.debug("AddImageError: {} -> {}",error,url);
-        AddImage(url, new ChatImageFrame<>(error));
+        current.error(url, error);
     }
-    /**
-     * NSFW列表
-     */
-    private static final HashMap<String, Integer> nsfws = new HashMap<>();
-    public static void AddNsfw(String url, Integer value) {
-        nsfws.put(url, value);
-    }
-    public static boolean ContainNsfw(String url) {
-        return nsfws.containsKey(url);
-    }
-    public static Integer getNsfw(String url) {
-        if(ContainNsfw(url))
-            return nsfws.get(url);
-        else
-            return null;
-    }
-    /**
-     * 用户本地分块缓存
-     */
-    public static HashMap<String, HashMap<Integer, ChatImageIndex>> CLIENT_CACHE_MAP = new HashMap<>();
 
+    public static void AddNsfw(String url, Integer value) {
+        if (url != null && value != null) nsfws.put(url, value);
+    }
+
+    public static boolean ContainNsfw(String url) {
+        return url != null && nsfws.containsKey(url);
+    }
+
+    public static Integer getNsfw(String url) {
+        return url == null ? null : nsfws.get(url);
+    }
 }

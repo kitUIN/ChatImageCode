@@ -1,23 +1,13 @@
-import com.github.jengelman.gradle.plugins.shadow.tasks.ShadowJar
-buildscript {
-    repositories {
-        jcenter()
-        gradlePluginPortal()
-    }
-}
 plugins {
     id 'java'
     id 'maven-publish'
-    id 'signing'
-
     id 'com.github.johnrengelman.shadow' version '7.1.2'
 }
 
-
-apply plugin: 'com.github.johnrengelman.shadow'
-
-
 repositories {
+    if (project.hasProperty('testZstd')) {
+        mavenLocal { content { includeModule('com.github.luben', 'zstd-jni') } }
+    }
     mavenCentral()
     maven {
         name = 'clojars'
@@ -33,9 +23,14 @@ dependencies {
     shade 'com.squareup.okhttp3:okhttp:3.14.9'
     shade 'com.squareup.okio:okio:1.17.2'
     shade 'com.madgag:animated-gif-lib:1.4'
-    implementation 'com.google.guava:guava:31.0.1-jre'
+    shade 'com.twelvemonkeys.imageio:imageio-webp:3.15.3'
+
     implementation 'com.google.code.gson:gson:2.8.9'
-    implementation 'commons-io:commons-io:2.5'
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.10.3'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher:1.10.3'
+    if (project.hasProperty('testZstd')) {
+        testRuntimeOnly 'com.github.luben:zstd-jni:1.5.5-11'
+    }
 
 }
 sourceCompatibility = JavaVersion.VERSION_1_8
@@ -58,55 +53,22 @@ shadowJar {
     relocate "okhttp3", "chatimage.okhttp3"
     relocate "okio", "chatimage.okio"
     relocate "com.madgag.gif.fmsware", "chatimage.com.madgag.gif.fmsware"
-    // destinationDirectory = file("D:/IdeaProjects/ChatImage-fabric-1.16/libs")
+    relocate "com.twelvemonkeys", "chatimage.com.twelvemonkeys"
+    // WebPDecoder instantiates the reader directly. Keep its providers private to the mod.
+    exclude 'META-INF/services/javax.imageio.spi.*'
 }
 
+jar { archiveClassifier = 'plain' }
 assemble.dependsOn shadowJar
-
 
 test {
     useJUnitPlatform()
+    systemProperty 'chatimage.test.zstd', project.hasProperty('testZstd')
 }
 tasks.withType(JavaCompile).configureEach {
-    options.encoding = "UTF-8"
+    options.encoding = 'UTF-8'
+    if (JavaVersion.current().isJava9Compatible()) options.release = 8
 }
-
-//tasks.register('fatJar', Jar) {
-//    manifest.from jar.manifest
-//    archiveClassifier.set('')
-//    // destinationDir(new File("D:\\out"))
-//    from {
-//        configurations.runtimeClasspath.collect { it.isDirectory() ? it : zipTree(it) }
-//    } {
-//        exclude "META-INF/*.SF"
-//        exclude "META-INF/*.DSA"
-//        exclude "META-INF/*.RSA"
-//    }
-//    with jar
-//}
-//tasks.register('javaDoc', Javadoc) {
-//    delete("javadoc/") // 清理旧的 javadoc
-//
-//    options {
-//        encoding('UTF-8') //支持中文，避免乱码
-//        charSet('UTF-8') //支持中文，避免乱码
-//        memberLevel = JavadocMemberLevel.PUBLIC //保留 public 的方法
-//        linkSource true
-//        author false //是否保留作者
-//        noTree true //是否生成树状结构
-//        noIndex true
-//        noNavBar true
-//    }
-//
-//    source = sourceSets.main.allJava
-//    classpath += configurations.compile
-//    //classpath += files({ project(':你的模块名').sourceSets.main.compileClasspath })
-//    destinationDir = file("javadoc/")
-//
-//    failOnError false
-//}
-
-
 
 javadoc {
     options.addStringOption("charset", "UTF-8")
@@ -157,7 +119,7 @@ publishing {
             } else {
                 url = "https://maven.kituin.fun/releases"
             }
-//            credentials(PasswordCredentials)
+
             credentials {
                 username = findProperty("user") ?: System.getenv("KITUIN_USERNAME")
                 password = findProperty("pwd") ?: System.getenv("KITUIN_PASSWORD")
@@ -168,7 +130,3 @@ publishing {
         }
     }
 }
-
-//signing {
-//    sign(publishing.publications.mavenJava)
-//}

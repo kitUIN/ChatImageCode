@@ -1,30 +1,25 @@
 package io.github.kituin.ChatImageCode;
 
-
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import io.github.kituin.ChatImageCode.enums.UrlMethod;
 import io.github.kituin.ChatImageCode.exception.InvalidChatImageCodeException;
 
 import java.io.File;
 import java.net.URI;
-import java.net.URISyntaxException;
 import java.nio.file.Paths;
-import java.util.Objects;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static io.github.kituin.ChatImageCode.ChatImageCodeInstance.CLIENT_ADAPTER;
-import static io.github.kituin.ChatImageCode.ChatImageCodeInstance.SERVER_ADAPTER;
 
 
 /**
  * @author kitUIN
  */
 public class ChatImageCode {
-    public static final Pattern pattern = Pattern.compile("\\[\\[CICode,(.+)\\]\\]");
+    public static final Pattern pattern = Pattern.compile("\\[\\[CICode,(.*?)\\]\\](?!\\])");
 
     private String url = "";
     private boolean nsfw = false;
@@ -38,12 +33,117 @@ public class ChatImageCode {
     private String suffix = DEFAULT_SUFFIX;
     private boolean isSelf = false;
     private final long timestamp;
-    private String httpUrl;
-    private UrlMethod urlMethod = UrlMethod.UNKNOWN;
     private String fileUrl;
+    private boolean prepared;
 
     private ChatImageCode() {
         this.timestamp = System.currentTimeMillis();
+    }
+
+    private ChatImageCode(ChatImageCode source) {
+        this();
+        this.url = source.url;
+        this.fileUrl = source.fileUrl;
+        this.prepared = source.prepared;
+        this.name = source.name;
+        this.prefix = source.prefix;
+        this.suffix = source.suffix;
+        this.nsfw = source.nsfw;
+        this.isSelf = source.isSelf;
+    }
+
+    /**
+     * Parse the first CICode in text without starting any image request.
+     * Call {@link Builder#fromDescriptor(ChatImageDescriptor)} to load it.
+     */
+    public static ChatImageDescriptor parse(String text) throws InvalidChatImageCodeException {
+        if (text != null) {
+            Matcher matcher = pattern.matcher(text);
+            if (matcher.find()) return ChatImageDescriptor.parseFields(matcher.group(1));
+        }
+        throw new InvalidChatImageCodeException("Missing CICode");
+    }
+
+    /** Accept only a single CICode occupying the entire input, as required for a text tooltip. */
+    public static ChatImageDescriptor parseExact(String text) throws InvalidChatImageCodeException {
+        if (text != null) {
+            Matcher matcher = pattern.matcher(text);
+            // matches() would let the reluctant field capture grow across adjacent tags.
+            if (matcher.lookingAt() && matcher.end() == text.length()) {
+                return ChatImageDescriptor.parseFields(matcher.group(1));
+            }
+        }
+        throw new InvalidChatImageCodeException("Expected one complete CICode");
+    }
+
+    /** Create a displayable message without touching the cache or starting a request. */
+    public static ChatImageCode lazy(String text) throws InvalidChatImageCodeException {
+        return lazy(parse(text));
+    }
+
+    public static ChatImageCode lazy(ChatImageDescriptor descriptor) {
+        return lazy(descriptor, false);
+    }
+
+    public static ChatImageCode lazy(ChatImageDescriptor descriptor, boolean isSelf) {
+        ChatImageCode code = new ChatImageCode();
+        code.isSelf = isSelf;
+        code.prepare(descriptor);
+        return code;
+    }
+
+    /** Per-screen last-value cache for loaders which encode hover events as plain text. */
+    public static final class Hover {
+        private String text;
+        private ChatImageCode code;
+
+        /** Returns null for ordinary text. Both matches and misses are reused across frames. */
+        public ChatImageCode resolve(String encoded) {
+            if (encoded == null) {
+                clear();
+            } else if (!encoded.equals(text)) {
+                text = encoded;
+                code = null;
+                if (encoded.startsWith("[[CICode,")) {
+                    try {
+                        code = lazy(parseExact(encoded));
+                    } catch (InvalidChatImageCodeException ignored) {
+                        // A malformed tag is still a valid vanilla tooltip.
+                    }
+                }
+            }
+            return code;
+        }
+
+        public void clear() {
+            text = null;
+            code = null;
+        }
+    }
+
+    public boolean canPreview(boolean allowNsfw) {
+        return !nsfw || allowNsfw || ClientStorage.ContainNsfw(getUrl())
+                || (fileUrl != null && ClientStorage.ContainNsfw(url));
+    }
+
+    /**
+     * Call before getFrame() on hover. False means confirmation is needed.
+     * Failures belong to the session cache. A missing channel may become available later.
+     */
+    public boolean load(boolean allowNsfw) {
+        if (!canPreview(allowNsfw)) return false;
+        if (CLIENT_ADAPTER != null && ClientStorage.cache().needsRequest(getUrl())) {
+            if (!prepared) {
+                try {
+                    prepare(ChatImageDescriptor.parseUri(url));
+                } catch (InvalidChatImageCodeException invalid) {
+                    invalidUrl(url);
+                    return true;
+                }
+            }
+            ClientLoadImage();
+        }
+        return true;
     }
 
     /**
@@ -59,141 +159,87 @@ public class ChatImageCode {
     }
 
 
-    /**
-     * 匹配 {@link ChatImageCode}
-     *
-     * @param originalCode 字符串模式的 {@link ChatImageCode}
-     * @throws InvalidChatImageCodeException 匹配失败
-     */
-    private void match(String originalCode) throws InvalidChatImageCodeException {
-        Matcher matcher = pattern.matcher(originalCode);
-        if (matcher.find()) {
-            slice(matcher.group(1));
-        } else {
-            throw new InvalidChatImageCodeException(originalCode + "<-can not find any String to ChatImageCode, Please Recheck");
+    /** The cache key, which is a native filesystem path for loaded local images. */
+    public String getUrl() {
+        return fileUrl == null ? url : fileUrl;
+    }
+
+    /** The URI used in chat and JSON, even when the cache uses a native path. */
+    public String getOriginalUrl() {
+        return url;
+    }
+
+    public void checkUrl(String url) {
+        try {
+            prepare(ChatImageDescriptor.parseUri(url));
+            ClientLoadImage();
+        } catch (InvalidChatImageCodeException e) {
+            invalidUrl(url);
         }
     }
 
-    /**
-     * slice each code variable
-     */
-    private void slice(String rawCode) throws InvalidChatImageCodeException {
-        String[] raws = rawCode.split(",");
-        for (String raw : raws) {
-            String[] temps = raw.split("=", 2);
-            if (temps.length == 2) {
-                switch (temps[0].trim()) {
-                    case "url":
-                        checkUrl(temps[1].trim());
-                        break;
-                    case "nsfw":
-                        this.nsfw = Boolean.parseBoolean(temps[1].trim());
-                        break;
-                    case "name":
-                        this.name = temps[1].trim();
-                        break;
-                    case "pre":
-                        this.prefix = temps[1];
-                        break;
-                    case "suf":
-                        this.suffix = temps[1];
-                        break;
-                }
-            } else {
-                throw new InvalidChatImageCodeException(raw + "<-can not match the value of ChatImageCode, Please Recheck");
+    private void invalidUrl(String value) {
+        url = value == null ? "" : value;
+        fileUrl = null;
+        prepared = false;
+        if (!url.isEmpty()) ClientStorage.AddImageError(url, ChatImageFrame.FrameError.INVALID_URL);
+    }
+
+    private void prepare(ChatImageDescriptor descriptor) {
+        name = descriptor.getName();
+        prefix = descriptor.getPrefix();
+        suffix = descriptor.getSuffix();
+        nsfw = descriptor.isNsfw();
+        prepare(descriptor.getUri());
+    }
+
+    private void prepare(URI uri) {
+        prepared = true;
+        url = uri.toString();
+        fileUrl = null;
+        if ("file".equalsIgnoreCase(uri.getScheme())) {
+            try {
+                fileUrl = Paths.get(uri).toString();
+            } catch (IllegalArgumentException e) {
+                // A foreign platform's file URI can be valid on the sender.
+                prepared = false;
             }
         }
-        if (this.url.isEmpty()) {
-            throw new InvalidChatImageCodeException("not match url in ChatImageCode, Please Recheck");
-        }
-    }
-
-
-    public String getUrl() {
-        switch (urlMethod) {
-            case HTTP:
-                return httpUrl;
-            case FILE:
-                return fileUrl;
-            default:
-                return url;
-        }
-    }
-
-    /**
-     * 检查Url
-     *
-     * @param url url
-     */
-    public void checkUrl(String url) {
-        if (url == null || url.isEmpty()) {
-            ClientStorage.AddImageError(url, ChatImageFrame.FrameError.INVALID_URL);
-            return;
-        }
-        this.url = url.replace("\\", "/").replace(" ", "%20");
-        URI uri;
-        try {
-            uri = new URI(this.url);
-        } catch (URISyntaxException e) {
-            ClientStorage.AddImageError(this.url, ChatImageFrame.FrameError.INVALID_URL);
-            return;
-        }
-        if (Objects.equals(uri.getScheme(), "https") || Objects.equals(uri.getScheme(), "http")) {
-            this.urlMethod = UrlMethod.HTTP;
-            this.httpUrl = uri.toString();
-        } else if (Objects.equals(uri.getScheme(), "file")) {
-            this.urlMethod = UrlMethod.FILE;
-            this.fileUrl = Paths.get(uri).toString().replace("file:///", "");
-        } else {
-            ClientStorage.AddImageError(this.url, ChatImageFrame.FrameError.INVALID_URL);
-        }
-        if (CLIENT_ADAPTER == null) return;
-        ClientLoadImage();
     }
 
     private void ClientLoadImage() {
-        CLIENT_ADAPTER.checkCachePath();
-        if (urlMethod == UrlMethod.HTTP) {
-            if (!ClientStorage.ContainImageAndCheck(this.httpUrl)) {
-                boolean f = HttpImageHandler.request(this.httpUrl);
-                if (!f) {
-                    ClientStorage.AddImageError(this.httpUrl, ChatImageFrame.FrameError.INVALID_URL);
-                }
+        IClientAdapter adapter = CLIENT_ADAPTER;
+        if (adapter == null) return;
+        if (!prepared) {
+            invalidUrl(url);
+            return;
+        }
+        if (ClientStorage.ContainImageAndCheck(getUrl())) return;
+        if (ImageAccess.isAttachment(url)) {
+            ImageAccess.loadAttachment(url);
+            return;
+        }
+        adapter.checkCachePath();
+        if (fileUrl == null) {
+            if (!HttpImageHandler.request(url)) {
+                ClientStorage.AddImageError(url, ChatImageFrame.FrameError.INVALID_URL);
             }
-        } else if (urlMethod == UrlMethod.FILE) {
-            File file = new File(this.fileUrl);
-            if (!ClientStorage.ContainImageAndCheck(this.fileUrl)) {
-                boolean fileExist = file.exists();
-                if (fileExist) {
-                    FileImageHandler.loadFile(this.fileUrl);
-                }
-                CLIENT_ADAPTER.sendToServer(this.fileUrl, file, fileExist);
-            }
+        } else {
+            File file = new File(fileUrl);
+            boolean fileExist = ImageAccess.allowLocal(file) && file.exists();
+            if (fileExist) FileImageHandler.loadFile(fileUrl);
+            else ClientStorage.AddImageError(fileUrl, ChatImageFrame.FrameError.INVALID_URL);
         }
     }
 
     public void retry() {
+        ClientStorage.cache().clearError(getUrl());
         checkUrl(this.url);
     }
 
     @Override
     public String toString() {
-        StringBuilder sb = new StringBuilder();
-        sb.append("[[CICode");
-        if (nsfw) {
-            sb.append(",nsfw=true");
-        }
-        if (name != null && !name.equals(DEFAULT_NAME)) {
-            sb.append(",name=").append(name);
-        }
-        if (!Objects.equals(prefix, DEFAULT_PREFIX)) {
-            sb.append(",nsfw=").append(suffix);
-        }
-        if (!Objects.equals(suffix, DEFAULT_SUFFIX)) {
-            sb.append(",suffix=").append(suffix);
-        }
-        sb.append(",url=").append(this.url);
-        return sb.append("]]").toString();
+        return ChatImageDescriptor.encode(url, name, prefix, suffix, nsfw);
     }
 
     public String getName() {
@@ -217,7 +263,8 @@ public class ChatImageCode {
     }
 
     public boolean isTimeout() {
-        return System.currentTimeMillis() > this.timestamp + 1000L * CLIENT_ADAPTER.getTimeOut();
+        IClientAdapter adapter = CLIENT_ADAPTER;
+        return adapter != null && System.currentTimeMillis() > timestamp + 1000L * adapter.getTimeOut();
     }
 
 
@@ -282,7 +329,7 @@ public class ChatImageCode {
         if (!code.getName().equals(DEFAULT_NAME)) jsonObject.addProperty("name", code.getName());
         if (!code.getPrefix().equals(DEFAULT_PREFIX)) jsonObject.addProperty("prefix", code.getPrefix());
         if (!code.getSuffix().equals(DEFAULT_SUFFIX)) jsonObject.addProperty("suffix", code.getSuffix());
-        jsonObject.addProperty("url", code.getUrl());
+        jsonObject.addProperty("url", code.getOriginalUrl());
         if (code.isNsfw()) jsonObject.addProperty("nsfw", code.isNsfw());
         return jsonObject;
     }
@@ -295,7 +342,7 @@ public class ChatImageCode {
         }
 
         public ChatImageCode build() {
-            return code;
+            return new ChatImageCode(code);
         }
 
         /**
@@ -306,7 +353,13 @@ public class ChatImageCode {
          * @throws InvalidChatImageCodeException 识别失败
          */
         public Builder fromCode(String ciCode) throws InvalidChatImageCodeException {
-            code.match(ciCode);
+            return fromDescriptor(parse(ciCode));
+        }
+
+        /** Load an already validated image using the installed client adapter. */
+        public Builder fromDescriptor(ChatImageDescriptor descriptor) {
+            code.prepare(descriptor);
+            code.ClientLoadImage();
             return this;
         }
 
@@ -332,14 +385,11 @@ public class ChatImageCode {
             return this;
         }
 
-        /**
-         * 设置url
-         *
-         * @param url url
-         * @return {@link Builder}
-         */
+        /** Store a wire URL without loading it (commands and JSON deserialization). */
         public Builder setUrlForce(String url) {
-            code.url = url;
+            code.url = url == null ? "" : url;
+            code.fileUrl = null;
+            code.prepared = false;
             return this;
         }
 

@@ -1,56 +1,50 @@
 package io.github.kituin.ChatImageCode.Http;
 
-import io.github.kituin.ChatImageCode.Http.IProgressListener;
-import okhttp3.Interceptor;
 import okhttp3.MediaType;
-import okhttp3.Response;
 import okhttp3.ResponseBody;
-import okio.*;
+import okio.Buffer;
+import okio.BufferedSource;
+import okio.ForwardingSource;
+import okio.Okio;
 
 import java.io.IOException;
 
+/** Counts bytes without buffering or copying the entire response. A length of -1 is unknown. */
 public class ProgressResponseBody extends ResponseBody {
+    private final ResponseBody body;
+    private final IProgressListener listener;
+    private BufferedSource source;
 
-    private final ResponseBody responseBody;
-    private final IProgressListener progressListener;
-    private BufferedSource bufferedSource;
-
-    public ProgressResponseBody(ResponseBody responseBody, IProgressListener progressListener){
-        this.responseBody = responseBody;
-        this.progressListener = progressListener;
+    public ProgressResponseBody(ResponseBody body, IProgressListener listener) {
+        this.body = body;
+        this.listener = listener;
     }
 
     @Override
     public MediaType contentType() {
-        return responseBody.contentType();
+        return body.contentType();
     }
 
     @Override
     public long contentLength() {
-        return responseBody.contentLength();
+        return body.contentLength();
     }
-
 
     @Override
     public BufferedSource source() {
-        if (bufferedSource == null){
-            bufferedSource = Okio.buffer(createSource(responseBody.source()));
-        }
-        return bufferedSource;
-    }
+        if (source == null) {
+            source = Okio.buffer(new ForwardingSource(body.source()) {
+                private long total;
 
-    private Source createSource(Source source){
-        return new ForwardingSource(source) {
-            long totalBytesRead = 0L;
-            @Override
-            public long read(Buffer sink, long byteCount) throws IOException {
-                long bytesRead = super.read(sink,byteCount);
-                //不断统计当前下载好的数据
-                totalBytesRead += bytesRead != -1 ? bytesRead : 0;
-                //接口回调
-                progressListener.update(totalBytesRead,responseBody.contentLength(),bytesRead == -1);
-                return bytesRead;
-            }
-        };
+                @Override
+                public long read(Buffer sink, long byteCount) throws IOException {
+                    long count = super.read(sink, byteCount);
+                    if (count > 0) total += count;
+                    listener.update(total, contentLength(), count == -1);
+                    return count;
+                }
+            });
+        }
+        return source;
     }
 }

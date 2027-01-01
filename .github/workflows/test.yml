@@ -1,0 +1,30 @@
+name: Test ChatImageCode
+
+on:
+  push:
+    branches: [gradle]
+  pull_request:
+    branches: [gradle]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        java: [8, 17]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: gradle
+      - name: Compile, test and package
+        run: bash gradlew build --no-daemon
+      - name: Verify optional Zstd provider
+        if: matrix.java == 17
+        run: bash gradlew test -PtestZstd --no-daemon

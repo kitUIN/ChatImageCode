@@ -1,49 +1,64 @@
 package io.github.kituin.ChatImageCode;
 
-import java.io.File;
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 
+/** Minecraft integration. Implementations own render-thread scheduling. */
 public interface IClientAdapter {
-
-    /**
-     * 获取配置的超时时间
-     * @return 超时时间
-     */
+    /** Network timeout in seconds. */
     int getTimeOut();
 
-    /**
-     * 不同版本的处理材质方法,请自己实现
-     * @param image 图片的InputStream
-     * @return 注册好的材质Texture
-     * @param <T> 不同版本的材质ID类
-     * @throws IOException 读取错误
-     */
     <T> ChatImageFrame.TextureReader<T> loadTexture(InputStream image) throws IOException;
 
     /**
-     * 发包
-     * @param url url
-     * @param file 文件
-     * @param isToServer 发送到服务器
+     * Override to upload pixels directly. The PNG fallback keeps existing
+     * adapters binary compatible and avoids assumptions about pixel formats.
      */
-    void sendToServer(String url, File file, boolean isToServer);
+    default <T> ChatImageFrame.TextureReader<T> loadTexture(BufferedImage image) throws IOException {
+        ByteArrayOutputStream png = new ByteArrayOutputStream();
+        if (!ImageIO.write(image, "png", png)) throw new IOException("No PNG encoder available");
+        return loadTexture(new ByteArrayInputStream(png.toByteArray()));
+    }
 
-    /**
-     * 检查Cache Path是否存在,若不存在则新建
-     */
+    /** Enable eviction only when the adapter can really free the underlying textures. */
+    default boolean supportsTextureRelease() {
+        return false;
+    }
+
+    /** Queue disposal after outstanding draws. Loaders should use their render executor. */
+    default void scheduleTextureRelease(Runnable task) {
+        task.run();
+    }
+
+    /** Destroy one registered texture. */
+    default void releaseTexture(Object id) {
+        // Old adapters retain their registered textures for the session.
+    }
+
+    /** Show a local translation on the game thread. Never pass the original draft or path. */
+    default void uploadNotice(String translationKey) {
+    }
+
+    default void uploadStarted() {
+        uploadNotice("upload_started.chatimage.message");
+    }
+
+    default void uploadCancelled() {
+        uploadNotice("upload_cancelled.chatimage.message");
+    }
+
+    default void uploadFailed(ChatImageFrame.FrameError error) {
+        uploadNotice(error.toTranslationKey());
+    }
+
     void checkCachePath();
 
-    /**
-     * 最大文件大小(KB)
-     * @return 最大文件大小(KB)
-     */
+    /** Maximum encoded image size in KiB. */
     int getMaxFileSize();
-    /**
-     * 获取下载进度
-     * @param process 进度
-     * @return 进度文本
-     * @param <T> 抽象类文本
-     */
+
     <T> T getProcessMessage(int process);
 }
